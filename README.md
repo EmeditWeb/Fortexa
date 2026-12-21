@@ -164,6 +164,39 @@ Before committing a policy change, operators can dry-run the unsaved draft from 
 
 Simulation is strictly read-only: it never saves the policy and never consumes usage. Saving still happens only through `POST /api/policy`. See `src/lib/decision/simulate.ts` and `POST /api/policy/simulate`.
 
+### 6.1b In-Memory Agent Plan Comparison
+
+The AI planner keeps the latest two revisions in the decision console only; revisions are not persisted. The comparison aligns steps by their stable `id` (repeated ids pair by occurrence order), then reports additions, removals, relative order changes, and changed filter outcomes. It returns positions and outcomes only—not step contents, prompts, or prompt context. The console clears this comparison when the active wallet/user identity changes or authentication starts a session recheck.
+
+Example:
+
+```ts
+import { comparePlanRevisions } from "@/lib/ai/plan-filter";
+
+const diff = comparePlanRevisions(
+  [
+    { id: "lookup", status: "allowed", decision: "APPROVE" },
+    { id: "pay", status: "allowed", decision: "APPROVE" },
+  ],
+  [
+    { id: "pay", status: "dropped", decision: "BLOCK" },
+    { id: "lookup", status: "allowed", decision: "APPROVE" },
+  ],
+);
+console.log(diff.map(({ beforeIndex, afterIndex, changes }) => ({ beforeIndex, afterIndex, changes })));
+```
+
+Expected output:
+
+```json
+[
+  { "beforeIndex": 2, "afterIndex": 1, "changes": ["reordered", "outcome-changed"] },
+  { "beforeIndex": 1, "afterIndex": 2, "changes": ["reordered"] }
+]
+```
+
+Reproduce the example assertion and edge-case coverage with `npm test -- src/lib/ai/plan-filter.test.ts`.
+
 ### 6.2 Signed XDR Payment Path
 
 1. Evaluate action in `/console` with a **payment quote** (`paymentQuoteInput`: destination, optional memo, network). On `APPROVE`/`WARN`, Fortexa stores an immutable `paymentQuote` on the audit entry.
@@ -462,6 +495,32 @@ JSON `POST` routes that accept request bodies enforce a shared size limit before
 - `GET /api/policy/history` (`operator`)
 - `POST /api/policy/rollback` (`operator`)
 - `POST /api/policy/rollback/preview` (`operator`) — read-only rollback impact preview
+
+#### Selective policy import example
+
+In the Policy editor, choose **Import Policy**, select one or more rule groups (for
+example `allowedDomains`), and apply the previewed merge as a draft. Unselected
+groups are untouched. Example merge input:
+
+```ts
+mergePolicyImportSections(
+  { ...activePolicy, allowedDomains: ["api.example.com"] },
+  { ...activePolicy, allowedDomains: ["api.example.com", "data.example.com"] },
+  ["allowedDomains"],
+)
+```
+
+Expected result:
+
+```json
+{
+  "allowedDomains": ["api.example.com", "data.example.com"]
+}
+```
+
+The preview reports added (`data.example.com`), replaced, and untouched values.
+The import is blocked if the complete merged policy is invalid or if an identifier
+is simultaneously allowed and blocked.
 
 ### Decision / Planning
 - `POST /api/decision` (`operator`)

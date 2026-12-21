@@ -1,5 +1,6 @@
 import { cookies } from "next/headers";
 
+import { ActivityPeriodExport } from "@/components/activity-period-export";
 import { ActivityTimeline } from "@/components/activity-timeline";
 import { AUTH_COOKIE_KEY, verifySessionToken } from "@/lib/auth/session";
 import { isSessionRevoked } from "@/lib/auth/session-revocation";
@@ -20,6 +21,7 @@ export default async function ActivityPage() {
   return (
     <div className="container mx-auto p-4">
       <h1 className="text-2xl font-bold mb-6">Activity</h1>
+      {active ? <ActivityPeriodExport /> : null}
       <ActivityTimeline entries={entries} />
     </div>
   );

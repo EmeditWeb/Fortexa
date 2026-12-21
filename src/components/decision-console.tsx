@@ -20,6 +20,8 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Stepper } from "@/components/ui/stepper";
 import { signFreighterXdr, type FreighterSignErrorCode } from "@/lib/auth/freighter";
+import { PLAN_ERRORS } from "@/lib/ai/plan-errors";
+import { comparePlanRevisions, type PlanRevisionStep } from "@/lib/ai/plan-filter";
 import { useAuthSession } from "@/lib/auth/use-auth-session";
 import { demoScenarios } from "@/lib/scenarios/seed";
 import type { AgentAction } from "@/lib/types/domain";
@@ -77,9 +79,24 @@ type BuildPaymentResponse = {
   buildAuthorization?: string;
 };
 
-type AgentPlanResponse = { ok?: boolean; error?: string; action?: AgentAction };
+type AgentPlanResponse = {
+  ok?: boolean;
+  error?: string;
+  code?: string;
+  action?: AgentAction;
+  decision?: PlanRevisionStep["decision"];
+};
 
 type ToastItem = { id: string; kind: "success" | "error"; text: string };
+type PlanRevision = {
+  outcome: "allowed" | "blocked";
+  steps: PlanRevisionStep[];
+};
+type PlanRevisionState = {
+  identity: string;
+  previous: PlanRevision | null;
+  current: PlanRevision | null;
+};
 
 const WIZARD_STEPS = [
   { id: 1, label: "Intent" },
@@ -89,7 +106,9 @@ const WIZARD_STEPS = [
 ];
 
 export function DecisionConsole() {
-  const { isOperator, loading: sessionLoading } = useAuthSession();
+  const { isOperator, loading: sessionLoading, wallet, email } = useAuthSession();
+  const sessionIdentity = `${isOperator ? "operator" : "read-only"}:${wallet ?? email ?? "anonymous"}`;
+  const planSessionIdentity = sessionIdentity;
   const [step, setStep] = useState(1);
   const [intentMode, setIntentMode] = useState<"scenario" | "ai">("scenario");
   const [selectedScenarioId, setSelectedScenarioId] = useState(demoScenarios[0]?.id ?? "");
@@ -126,6 +145,29 @@ export function DecisionConsole() {
     resultCode?: string;
     operationCodes?: string[];
     } | null>(null);
+  const [storedPlanRevisions, setStoredPlanRevisions] = useState<PlanRevisionState>({
+    identity: planSessionIdentity,
+    previous: null,
+    current: null,
+  });
+  const planRevisions =
+    !sessionLoading && storedPlanRevisions.identity === planSessionIdentity
+      ? storedPlanRevisions
+      : { identity: planSessionIdentity, previous: null, current: null };
+  const revisionDiff =
+    planRevisions.previous && planRevisions.current
+      ? comparePlanRevisions(planRevisions.previous.steps, planRevisions.current.steps)
+      : [];
+
+  useEffect(() => {
+    // Reset comparison data when the user changes or auth starts a new session check.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setStoredPlanRevisions((stored) =>
+      stored.identity === planSessionIdentity && !sessionLoading
+        ? stored
+        : { identity: planSessionIdentity, previous: null, current: null },
+    );
+  }, [planSessionIdentity, sessionLoading]);
 
   const selectedScenario = useMemo(
     () => demoScenarios.find((s) => s.id === selectedScenarioId),
@@ -141,6 +183,17 @@ export function DecisionConsole() {
   const sendAmount =
     Number.isFinite(parsedExecuteAmount) && parsedExecuteAmount > 0 ? parsedExecuteAmount : evaluatedAmount;
   const destinationPreview = destination.trim().toUpperCase();
+
+  function recordPlanRevision(revision: PlanRevision) {
+    setStoredPlanRevisions((stored) => {
+      const current = stored.identity === planSessionIdentity ? stored.current : null;
+      return {
+        identity: planSessionIdentity,
+        previous: current,
+        current: revision,
+      };
+    });
+  }
 
   useEffect(() => {
     if (step === 4 && evaluatedAmount != null && !executeAmount) {
@@ -282,6 +335,9 @@ export function DecisionConsole() {
 
       const payload = (await response.json()) as AgentPlanResponse;
       if (!response.ok || payload.error || !payload.action) {
+        if (payload.code === PLAN_ERRORS.ENGINE_DENIED) {
+          recordPlanRevision({ outcome: "blocked", steps: [] });
+        }
         const err = payload.error ?? "AI action generation failed.";
         setMessage(err);
         pushToast("error", err);
@@ -289,6 +345,14 @@ export function DecisionConsole() {
       }
 
       setGeneratedAction(payload.action);
+      recordPlanRevision({
+        outcome: "allowed",
+        steps: [{
+          id: payload.action.id,
+          status: "allowed",
+          decision: payload.decision,
+        }],
+      });
       pushToast("success", "Action generated.");
     } catch (error) {
       const err = error instanceof Error ? error.message : "AI planning failed.";
@@ -572,6 +636,51 @@ export function DecisionConsole() {
                       {generatedAction.amountXLM} XLM → {generatedAction.domain}
                     </p>
                   </div>
+                ) : null}
+                {planRevisions.previous && planRevisions.current ? (
+                  <section
+                    role="region"
+                    aria-labelledby="plan-revision-comparison-title"
+                    aria-live="polite"
+                    className="space-y-2 rounded-xl border border-[hsl(var(--border))] p-4 text-sm"
+                  >
+                    <h3 id="plan-revision-comparison-title" className="font-medium">
+                      Plan revision comparison
+                    </h3>
+                    <p className="text-[hsl(var(--muted-foreground))]">
+                      Previous revision: {planRevisions.previous.outcome}. Current revision:{" "}
+                      {planRevisions.current.outcome}.
+                      {planRevisions.current.outcome === "blocked"
+                        ? " The live policy blocked this revision; its step details are not available."
+                        : ""}
+                    </p>
+                    {planRevisions.current.outcome === "blocked" && planRevisions.current.steps.length === 0 ? (
+                      <p>Step-level alignment is unavailable for this blocked revision.</p>
+                    ) : revisionDiff.length > 0 ? (
+                      <ol className="space-y-1" aria-label="Plan revision changes">
+                        {revisionDiff.map((row, index) => {
+                          const labels = row.changes.map((change) => ({
+                            added: "Added",
+                            removed: "Removed",
+                            reordered: "Order changed",
+                            "outcome-changed": "Filter outcome changed",
+                          })[change]);
+                          const status = (value: PlanRevisionStep["status"] | undefined, decision: PlanRevisionStep["decision"]) =>
+                            value ? `${value}${decision ? ` (${decision})` : ""}` : "—";
+                          return (
+                            <li key={`${row.beforeIndex ?? "new"}-${row.afterIndex ?? "old"}-${index}`}>
+                              Step {row.afterIndex ?? row.beforeIndex}:{" "}
+                              {labels.length > 0 ? labels.join(", ") : "Unchanged"}{" "}
+                              ({status(row.beforeStatus, row.beforeDecision)} →{" "}
+                              {status(row.afterStatus, row.afterDecision)})
+                            </li>
+                          );
+                        })}
+                      </ol>
+                    ) : (
+                      <p>No step changes.</p>
+                    )}
+                  </section>
                 ) : null}
               </div>
             )}
