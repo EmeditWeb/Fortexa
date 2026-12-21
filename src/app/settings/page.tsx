@@ -1,5 +1,6 @@
 import { cookies } from "next/headers";
 
+import { ActivityExportPanel } from "@/components/activity-export-panel";
 import { ActivityTimeline } from "@/components/activity-timeline";
 import { OpsDashboard } from "@/components/ops-dashboard";
 import { PolicyEditor } from "@/components/policy-editor";
@@ -39,7 +40,12 @@ export default async function SettingsPage({
       {activeTab === "wallet" ? <WalletStatusCard /> : null}
       {activeTab === "scenarios" ? <ScenariosCatalog /> : null}
       {activeTab === "ops" ? <OpsDashboard /> : null}
-      {activeTab === "activity" ? <ActivityTimeline entries={entries} /> : null}
+      {activeTab === "activity" ? (
+        <div className="space-y-6">
+          <ActivityExportPanel />
+          <ActivityTimeline entries={entries} />
+        </div>
+      ) : null}
     </div>
   );
 }

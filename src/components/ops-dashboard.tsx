@@ -31,6 +31,40 @@ type HealthResponse = {
   };
 };
 
+type PersistenceBucket = {
+  leMs: number | null;
+  label: string;
+  count: number;
+};
+
+type PersistenceOperationMetrics = {
+  operation: string;
+  samples: number;
+  failures: number;
+  failureRate: number;
+  minMs: number | null;
+  maxMs: number | null;
+  avgMs: number | null;
+  buckets: PersistenceBucket[];
+};
+
+type PersistenceStoreMetrics = {
+  store: string;
+  samples: number;
+  failures: number;
+  failureRate: number;
+  minMs: number | null;
+  maxMs: number | null;
+  avgMs: number | null;
+  buckets: PersistenceBucket[];
+  operations: PersistenceOperationMetrics[];
+};
+
+type PersistenceMetrics = {
+  bucketsMs: number[];
+  stores: PersistenceStoreMetrics[];
+};
+
 type MetricsResponse = {
   service: string;
   timestamp: string;
@@ -50,6 +84,7 @@ type MetricsResponse = {
     lastStatusCode: number;
     lastSeenAt: string;
   }>;
+  persistence?: PersistenceMetrics;
 };
 
 type AuditExportResponse = {
@@ -67,6 +102,18 @@ type MetricSample = {
 
 function formatPct(value: number) {
   return `${(value * 100).toFixed(2)}%`;
+}
+
+function formatLatencyRange(minMs: number | null, maxMs: number | null) {
+  if (minMs === null || maxMs === null) {
+    return "—";
+  }
+  return `${minMs.toFixed(2)}–${maxMs.toFixed(2)} ms`;
+}
+
+function slowestBucketLabel(buckets: PersistenceBucket[]) {
+  const slowest = [...buckets].reverse().find((bucket) => bucket.count > 0);
+  return slowest ? `${slowest.label} (${slowest.count})` : "—";
 }
 
 function formatShortTime(iso: string) {
@@ -359,6 +406,65 @@ export function OpsDashboard() {
                   <p>requests: {route.totalCount} · errors: {route.errorCount} · p95: {route.p95DurationMs.toFixed(1)} ms</p>
                 </div>
               ))
+            )}
+          </CardContent>
+        </Card>
+      </section>
+
+      <section className="grid gap-4">
+        <Card>
+          <CardHeader>
+            <CardTitle>Persistence Latency</CardTitle>
+            <CardDescription>
+              Per-store read/write timings with bounded latency buckets (milliseconds).
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            {!metrics?.persistence || metrics.persistence.stores.every((store) => store.samples === 0) ? (
+              <p className="text-sm text-[hsl(var(--muted-foreground))]">No persistence samples yet.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-sm">
+                  <caption className="sr-only">Persistence latency by store and operation</caption>
+                  <thead>
+                    <tr className="border-b border-[hsl(var(--border))] text-xs uppercase tracking-wider text-[hsl(var(--muted-foreground))]">
+                      <th scope="col" className="py-2 pr-3">Store</th>
+                      <th scope="col" className="py-2 pr-3">Operation</th>
+                      <th scope="col" className="py-2 pr-3">Samples</th>
+                      <th scope="col" className="py-2 pr-3">Failures</th>
+                      <th scope="col" className="py-2 pr-3">Latency range</th>
+                      <th scope="col" className="py-2">Slowest bucket</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {metrics.persistence.stores.flatMap((store) => [
+                      <tr key={`${store.store}:all`} className="border-b border-[hsl(var(--border))]">
+                        <td className="py-2 pr-3 font-medium capitalize">{store.store} (all)</td>
+                        <td className="py-2 pr-3">all</td>
+                        <td className="py-2 pr-3">{store.samples}</td>
+                        <td className="py-2 pr-3">{store.failures}</td>
+                        <td className="py-2 pr-3">{formatLatencyRange(store.minMs, store.maxMs)}</td>
+                        <td className="py-2">{slowestBucketLabel(store.buckets)}</td>
+                      </tr>,
+                      ...store.operations.map((operation) => (
+                        <tr
+                          key={`${store.store}:${operation.operation}`}
+                          className="border-b border-[hsl(var(--border)/0.5)]"
+                        >
+                          <td className="py-2 pr-3 capitalize">{store.store}</td>
+                          <td className="py-2 pr-3">{operation.operation}</td>
+                          <td className="py-2 pr-3">{operation.samples}</td>
+                          <td className="py-2 pr-3">{operation.failures}</td>
+                          <td className="py-2 pr-3">
+                            {formatLatencyRange(operation.minMs, operation.maxMs)}
+                          </td>
+                          <td className="py-2">{slowestBucketLabel(operation.buckets)}</td>
+                        </tr>
+                      )),
+                    ])}
+                  </tbody>
+                </table>
+              </div>
             )}
           </CardContent>
         </Card>

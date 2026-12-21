@@ -292,3 +292,97 @@ Reference fixtures live in scripts/fixtures/:
 | tampered-field.json | Entry with modified explanation (tamper detection) |
 | deleted-entry.json | Middle entry removed (gap detection) |
 | reordered-entries.json | Timestamps swapped to disguise reordering |
+
+---
+
+## Persistence Latency by Store and Operation
+
+Storage reads and writes in `audit-store` and `policy-store` are timed with a
+monotonic clock (`performance.now()` by default, injectable in tests) and
+aggregated into bounded latency buckets. No user records are logged or stored in
+the metrics.
+
+Implementation: [`src/lib/observability/persistence-metrics.ts`](../src/lib/observability/persistence-metrics.ts)
+
+- Fixed stores: `audit`, `policy`
+- Fixed operations: `read`, `write`
+- Bucket upper bounds (ms): `1, 5, 10, 25, 50, 100, 250, 500, 1000`, plus one overflow bucket
+- Each store/operation keeps only counters: samples, failures, min, max, total, bucket counts
+- A failed operation records a failure sample and rethrows the original error unchanged
+
+The JSON `/api/metrics` snapshot includes a `persistence` object, and the
+Prometheus output adds:
+
+| Metric | Type | Description |
+| --- | --- | --- |
+| `fortexa_persistence_samples_total` | counter | Persistence operations by `store` and `operation` |
+| `fortexa_persistence_failures_total` | counter | Failed persistence operations by `store` and `operation` |
+| `fortexa_persistence_latency_ms_bucket` | histogram-style | Cumulative bounded buckets by `store`, `operation` and `le` |
+| `fortexa_persistence_latency_ms_max` | gauge | Maximum observed latency in milliseconds |
+
+The `/ops` page renders a "Persistence Latency" table with a total row per store
+(range, sample count, failures, slowest bucket) and one row per operation.
+
+### Reproducible example
+
+```ts
+import {
+  getPersistenceMetricsSnapshot,
+  setPersistenceClock,
+  withPersistenceTiming,
+} from "./src/lib/observability/persistence-metrics";
+
+let now = 1000;
+setPersistenceClock(() => now);
+
+await withPersistenceTiming("audit", "read", async () => {
+  now += 12;
+  return "ok";
+});
+
+await withPersistenceTiming("policy", "write", async () => {
+  now += 40;
+  throw new Error("disk full");
+}).catch((error) => console.log(error.message));
+
+const audit = getPersistenceMetricsSnapshot().stores.find((store) => store.store === "audit");
+console.log(audit?.operations[0]);
+```
+
+Expected output:
+
+```text
+disk full
+{
+  operation: 'read',
+  samples: 1,
+  failures: 0,
+  failureRate: 0,
+  minMs: 12,
+  maxMs: 12,
+  avgMs: 12,
+  buckets: [
+    { leMs: 1, label: '<=1ms', count: 0 },
+    { leMs: 5, label: '<=5ms', count: 0 },
+    { leMs: 10, label: '<=10ms', count: 0 },
+    { leMs: 25, label: '<=25ms', count: 1 },
+    ...
+  ]
+}
+```
+
+Sample Prometheus lines after one audit read of 7 ms:
+
+```
+fortexa_persistence_samples_total{store="audit",operation="read"} 1
+fortexa_persistence_failures_total{store="audit",operation="read"} 0
+fortexa_persistence_latency_ms_bucket{store="audit",operation="read",le="5"} 0
+fortexa_persistence_latency_ms_bucket{store="audit",operation="read",le="10"} 1
+fortexa_persistence_latency_ms_max{store="audit",operation="read"} 7.00
+```
+
+### Tests
+
+`src/lib/observability/persistence-metrics.test.ts` covers clock injection,
+failed writes, empty samples, bucket boundaries and the metrics/Prometheus
+output.

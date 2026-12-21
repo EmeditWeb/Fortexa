@@ -6,7 +6,9 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { PolicyImportExport } from "@/components/policy-import-export";
 import { useAuthSession } from "@/lib/auth/use-auth-session";
+import { clonePolicy } from "@/lib/policy/import-export";
 import type { SimulationReport, SimulationSource } from "@/lib/decision/simulate";
 import type { DecisionType, PolicyConfig } from "@/lib/types/domain";
 
@@ -64,6 +66,13 @@ export function PolicyEditor() {
   const [simulating, setSimulating] = useState(false);
   const [simulation, setSimulation] = useState<SimulationReport | null>(null);
   const [simStatus, setSimStatus] = useState<string | null>(null);
+  const [importUndo, setImportUndo] = useState<{
+    policy: PolicyConfig;
+    allowedDomains: string;
+    blockedDomains: string;
+    allowedTools: string;
+    blockedTools: string;
+  } | null>(null);
 
   const writeDisabled = loading || sessionLoading || !isOperator;
 
@@ -76,6 +85,42 @@ export function PolicyEditor() {
       allowedTools: textToList(allowedTools),
       blockedTools: textToList(blockedTools),
     };
+  }
+
+  /** Apply a selective policy import to the draft only; never calls the server. */
+  function applyImportedPolicy(nextPolicy: PolicyConfig) {
+    if (!policy) {
+      return;
+    }
+
+    setImportUndo({
+      policy: clonePolicy(policy),
+      allowedDomains,
+      blockedDomains,
+      allowedTools,
+      blockedTools,
+    });
+    setPolicy(clonePolicy(nextPolicy));
+    setAllowedDomains(listToText(nextPolicy.allowedDomains));
+    setBlockedDomains(listToText(nextPolicy.blockedDomains));
+    setAllowedTools(listToText(nextPolicy.allowedTools));
+    setBlockedTools(listToText(nextPolicy.blockedTools));
+    setStatus("Imported sections applied to the draft. Save Policy to persist them.");
+  }
+
+  /** Restore the draft snapshot captured by the last import in one step. */
+  function undoImportedPolicy() {
+    if (!importUndo) {
+      return;
+    }
+
+    setPolicy(clonePolicy(importUndo.policy));
+    setAllowedDomains(importUndo.allowedDomains);
+    setBlockedDomains(importUndo.blockedDomains);
+    setAllowedTools(importUndo.allowedTools);
+    setBlockedTools(importUndo.blockedTools);
+    setImportUndo(null);
+    setStatus("Import undone. Draft restored to its previous state.");
   }
 
   async function loadPolicy() {
@@ -476,6 +521,14 @@ export function PolicyEditor() {
           ) : null}
         </CardContent>
       </Card>
+
+      <PolicyImportExport
+        currentPolicy={policy ? buildDraftPolicy(policy) : null}
+        disabled={sessionLoading || loading}
+        onApply={applyImportedPolicy}
+        canUndo={importUndo !== null}
+        onUndo={undoImportedPolicy}
+      />
 
       <div className="flex gap-2">
         <Button onClick={savePolicy} disabled={writeDisabled}>Save Policy</Button>
