@@ -1,6 +1,7 @@
 import { promises as fs } from "node:fs";
 
 import { defaultPolicyConfig } from "@/lib/policy/engine";
+import { withPersistenceTiming } from "@/lib/observability/persistence-metrics";
 import { runWithDatabase } from "@/lib/storage/db";
 import { getFortexaStoreDir, getFortexaStorePath } from "@/lib/storage/paths";
 import type { PolicyConfig } from "@/lib/types/domain";
@@ -169,7 +170,7 @@ async function ensureDbPolicyState() {
   });
 }
 
-export async function getPolicyConfig() {
+async function getPolicyConfigRaw() {
   const initialized = await ensureDbPolicyState();
   if (initialized.available) {
     const db = await runWithDatabase("getPolicyConfig", async (pool) => {
@@ -214,7 +215,11 @@ export async function getPolicyConfig() {
   };
 }
 
-export async function updatePolicyConfig(nextPolicy: PolicyConfig, updatedBy?: string) {
+export async function getPolicyConfig() {
+  return withPersistenceTiming("policy", "read", () => getPolicyConfigRaw());
+}
+
+async function updatePolicyConfigRaw(nextPolicy: PolicyConfig, updatedBy?: string) {
   const initialized = await ensureDbPolicyState();
   if (initialized.available) {
     const db = await runWithDatabase("updatePolicyConfig", async (pool) => {
@@ -262,7 +267,7 @@ export async function updatePolicyConfig(nextPolicy: PolicyConfig, updatedBy?: s
     }
   }
 
-  const current = await getPolicyConfig();
+  const current = await getPolicyConfigRaw();
   const historyStore = await readHistoryStore();
   const nextVersion = (current.version ?? 1) + 1;
   const normalized = normalizePolicy(nextPolicy);
@@ -280,7 +285,11 @@ export async function updatePolicyConfig(nextPolicy: PolicyConfig, updatedBy?: s
   return writeStore(normalized, nextVersion);
 }
 
-export async function getPolicyHistory(limit = 20) {
+export async function updatePolicyConfig(nextPolicy: PolicyConfig, updatedBy?: string) {
+  return withPersistenceTiming("policy", "write", () => updatePolicyConfigRaw(nextPolicy, updatedBy));
+}
+
+async function getPolicyHistoryRaw(limit = 20) {
   const initialized = await ensureDbPolicyState();
   if (initialized.available) {
     const db = await runWithDatabase("getPolicyHistory", async (pool) => {
@@ -318,7 +327,11 @@ export async function getPolicyHistory(limit = 20) {
   return entries.slice(0, Math.max(1, limit));
 }
 
-export async function rollbackPolicyVersion(targetVersion: number, updatedBy?: string) {
+export async function getPolicyHistory(limit = 20) {
+  return withPersistenceTiming("policy", "read", () => getPolicyHistoryRaw(limit));
+}
+
+async function rollbackPolicyVersionRaw(targetVersion: number, updatedBy?: string) {
   const initialized = await ensureDbPolicyState();
   if (initialized.available) {
     const db = await runWithDatabase("rollbackPolicyVersion", async (pool) => {
@@ -388,5 +401,9 @@ export async function rollbackPolicyVersion(targetVersion: number, updatedBy?: s
     throw new Error(`Policy version ${targetVersion} not found.`);
   }
 
-  return updatePolicyConfig(matched.policy, updatedBy ?? `rollback:${targetVersion}`);
+  return updatePolicyConfigRaw(matched.policy, updatedBy ?? `rollback:${targetVersion}`);
+}
+
+export async function rollbackPolicyVersion(targetVersion: number, updatedBy?: string) {
+  return withPersistenceTiming("policy", "write", () => rollbackPolicyVersionRaw(targetVersion, updatedBy));
 }

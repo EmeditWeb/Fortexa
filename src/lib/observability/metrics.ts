@@ -1,3 +1,8 @@
+import {
+  getPersistenceMetricsSnapshot,
+  resetPersistenceMetrics,
+} from "@/lib/observability/persistence-metrics";
+
 type MetricKey = `${string}:${string}`;
 
 export type DecisionOutcome = "APPROVE" | "WARN" | "REQUIRE_APPROVAL" | "BLOCK";
@@ -110,6 +115,7 @@ export function getMetricsSnapshot() {
       errorRate: totals.totalCount > 0 ? totals.errorCount / totals.totalCount : 0,
     },
     routes: byRoute,
+    persistence: getPersistenceMetricsSnapshot(),
   };
 }
 
@@ -156,6 +162,54 @@ export function toPrometheusText() {
     lines.push(`fortexa_stellar_submit_results_total{result="${result}"} ${count}`);
   }
 
+  const persistence = snapshot.persistence;
+  lines.push("# HELP fortexa_persistence_samples_total Total persistence operations by store and operation");
+  lines.push("# TYPE fortexa_persistence_samples_total counter");
+  for (const store of persistence.stores) {
+    for (const operation of store.operations) {
+      lines.push(
+        `fortexa_persistence_samples_total{store="${store.store}",operation="${operation.operation}"} ${operation.samples}`
+      );
+    }
+  }
+
+  lines.push("# HELP fortexa_persistence_failures_total Failed persistence operations by store and operation");
+  lines.push("# TYPE fortexa_persistence_failures_total counter");
+  for (const store of persistence.stores) {
+    for (const operation of store.operations) {
+      lines.push(
+        `fortexa_persistence_failures_total{store="${store.store}",operation="${operation.operation}"} ${operation.failures}`
+      );
+    }
+  }
+
+  lines.push("# HELP fortexa_persistence_latency_ms_bucket Persistence latency histogram buckets in milliseconds");
+  lines.push("# TYPE fortexa_persistence_latency_ms_bucket cumulative");
+  for (const store of persistence.stores) {
+    for (const operation of store.operations) {
+      let cumulative = 0;
+      for (const bucket of operation.buckets) {
+        cumulative += bucket.count;
+        const le = bucket.leMs === null ? "+Inf" : String(bucket.leMs);
+        lines.push(
+          `fortexa_persistence_latency_ms_bucket{store="${store.store}",operation="${operation.operation}",le="${le}"} ${cumulative}`
+        );
+      }
+    }
+  }
+
+  lines.push("# HELP fortexa_persistence_latency_ms_max Maximum observed persistence latency in milliseconds");
+  lines.push("# TYPE fortexa_persistence_latency_ms_max gauge");
+  for (const store of persistence.stores) {
+    for (const operation of store.operations) {
+      if (operation.maxMs !== null) {
+        lines.push(
+          `fortexa_persistence_latency_ms_max{store="${store.store}",operation="${operation.operation}"} ${operation.maxMs.toFixed(2)}`
+        );
+      }
+    }
+  }
+
   return `${lines.join("\n")}\n`;
 }
 
@@ -171,6 +225,7 @@ export function resetMetrics() {
   buckets.clear();
   decisionOutcomeCounts.clear();
   stellarSubmitResultCounts.clear();
+  resetPersistenceMetrics();
 }
 
 export function getDecisionOutcomeCounts(): ReadonlyMap<DecisionOutcome, number> {

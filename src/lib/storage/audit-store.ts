@@ -1,6 +1,7 @@
 import { promises as fs } from "node:fs";
 
 import { GENESIS_HASH, computeEntryHash } from "@/lib/audit/hash-chain";
+import { withPersistenceTiming } from "@/lib/observability/persistence-metrics";
 import { runWithDatabase } from "@/lib/storage/db";
 import { getFortexaStoreDir, getFortexaStorePath } from "@/lib/storage/paths";
 import type { AuditEntry, DailyUsage, DecisionType } from "@/lib/types/domain";
@@ -104,7 +105,7 @@ export async function getAuditEntryById(userId: string, entryId: string) {
   return entries.find((entry) => entry.id === entryId);
 }
 
-export async function listAuditEntries(userId: string, filter?: AuditFilter) {
+async function listAuditEntriesRaw(userId: string, filter?: AuditFilter) {
   const db = await runWithDatabase("listAuditEntries", async (pool) => {
     const result = await pool.query<{ payload: AuditEntry }>(
       `
@@ -134,7 +135,86 @@ export async function listAuditEntries(userId: string, filter?: AuditFilter) {
   );
 }
 
-export async function listAllAuditEntriesByUser(filter?: AuditFilter) {
+export async function listAuditEntries(userId: string, filter?: AuditFilter) {
+  return withPersistenceTiming("audit", "read", () => listAuditEntriesRaw(userId, filter));
+}
+
+export const AUDIT_PAGE_DEFAULT_LIMIT = 50;
+export const AUDIT_PAGE_MAX_LIMIT = 100;
+export const AUDIT_EXPORT_MAX_ROWS = 1000;
+
+export type AuditPageCursor = {
+  timestamp: string;
+  id: string;
+};
+
+export type AuditPageOptions = {
+  filter?: AuditFilter;
+  cursor?: AuditPageCursor | null;
+  snapshot?: AuditPageCursor | null;
+  limit?: number;
+};
+
+export type AuditPage = {
+  entries: AuditEntry[];
+  nextCursor: AuditPageCursor | null;
+  hasMore: boolean;
+  snapshot: AuditPageCursor;
+};
+
+/** Deterministic total order: newest timestamp first, then highest id first. */
+function compareEntriesDescending(
+  left: { timestamp: string; id: string },
+  right: { timestamp: string; id: string },
+): number {
+  if (left.timestamp !== right.timestamp) {
+    return left.timestamp < right.timestamp ? 1 : -1;
+  }
+  if (left.id !== right.id) {
+    return left.id < right.id ? 1 : -1;
+  }
+  return 0;
+}
+
+export async function listAuditEntriesPage(
+  userId: string,
+  options: AuditPageOptions = {},
+): Promise<AuditPage> {
+  return withPersistenceTiming("audit", "read", async () => {
+    const all = await listAuditEntriesRaw(userId, options.filter);
+    const sorted = [...all].sort(compareEntriesDescending);
+
+    const snapshot: AuditPageCursor =
+      options.snapshot ??
+      (sorted[0]
+        ? { timestamp: sorted[0].timestamp, id: sorted[0].id }
+        : { timestamp: "", id: "" });
+
+    // A snapshot pins the upper bound so inserts newer than the first page do
+    // not shift later pages. A cursor walks strictly older entries.
+    const withinSnapshot = options.snapshot
+      ? sorted.filter((entry) => compareEntriesDescending(entry, snapshot) >= 0)
+      : sorted;
+    const afterCursor = options.cursor
+      ? withinSnapshot.filter((entry) => compareEntriesDescending(entry, options.cursor!) > 0)
+      : withinSnapshot;
+
+    const requestedLimit = Math.floor(options.limit ?? AUDIT_PAGE_DEFAULT_LIMIT);
+    const limit = Math.max(1, Math.min(requestedLimit, AUDIT_PAGE_MAX_LIMIT));
+    const pageEntries = afterCursor.slice(0, limit);
+    const hasMore = afterCursor.length > limit;
+    const lastEntry = pageEntries[pageEntries.length - 1];
+
+    return {
+      entries: pageEntries,
+      hasMore,
+      nextCursor: hasMore && lastEntry ? { timestamp: lastEntry.timestamp, id: lastEntry.id } : null,
+      snapshot,
+    };
+  });
+}
+
+async function listAllAuditEntriesByUserRaw(filter?: AuditFilter) {
   const db = await runWithDatabase(
     "listAllAuditEntriesByUser",
     async (pool) => {
@@ -181,7 +261,11 @@ export async function listAllAuditEntriesByUser(filter?: AuditFilter) {
   return result;
 }
 
-export async function appendAuditEntry(userId: string, entry: AuditEntry) {
+export async function listAllAuditEntriesByUser(filter?: AuditFilter) {
+  return withPersistenceTiming("audit", "read", () => listAllAuditEntriesByUserRaw(filter));
+}
+
+async function appendAuditEntryRaw(userId: string, entry: AuditEntry) {
   const db = await runWithDatabase("appendAuditEntry", async (pool) => {
     const prevResult = await pool.query<{ entry_hash: string }>(
       `
@@ -233,7 +317,11 @@ export async function appendAuditEntry(userId: string, entry: AuditEntry) {
   await writeStore(store);
 }
 
-export async function getDailyUsage(userId: string) {
+export async function appendAuditEntry(userId: string, entry: AuditEntry) {
+  return withPersistenceTiming("audit", "write", () => appendAuditEntryRaw(userId, entry));
+}
+
+async function getDailyUsageRaw(userId: string) {
   const db = await runWithDatabase("getDailyUsage", async (pool) => {
     const result = await pool.query<{
       spent_xlm: number;
@@ -276,7 +364,11 @@ export async function getDailyUsage(userId: string) {
   );
 }
 
-export async function consumeUsage(userId: string, amountXLM: number) {
+export async function getDailyUsage(userId: string) {
+  return withPersistenceTiming("audit", "read", () => getDailyUsageRaw(userId));
+}
+
+async function consumeUsageRaw(userId: string, amountXLM: number) {
   const db = await runWithDatabase("consumeUsage", async (pool) => {
     const current = await pool.query<{
       spent_xlm: number;
@@ -327,7 +419,11 @@ export async function consumeUsage(userId: string, amountXLM: number) {
   await writeStore(store);
 }
 
-export async function resetAuditState(userId: string) {
+export async function consumeUsage(userId: string, amountXLM: number) {
+  return withPersistenceTiming("audit", "write", () => consumeUsageRaw(userId, amountXLM));
+}
+
+async function resetAuditStateRaw(userId: string) {
   const db = await runWithDatabase("resetAuditState", async (pool) => {
     await pool.query("DELETE FROM fortexa_audit_entries WHERE user_id = $1", [
       userId,
@@ -357,4 +453,8 @@ export async function resetAuditState(userId: string) {
     lastUpdated: new Date().toISOString(),
   };
   await writeStore(store);
+}
+
+export async function resetAuditState(userId: string) {
+  return withPersistenceTiming("audit", "write", () => resetAuditStateRaw(userId));
 }

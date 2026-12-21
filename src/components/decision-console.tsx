@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Loader2,
   Sparkles,
@@ -18,10 +18,16 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Stepper } from "@/components/ui/stepper";
+import {
+  PlanRevisionTracker,
+  diffPlanRevisions,
+  type PlanRevision,
+  type PlanStepDiffStatus,
+} from "@/lib/ai/plan-filter";
 import { signFreighterXdr, type FreighterSignErrorCode } from "@/lib/auth/freighter";
 import { useAuthSession } from "@/lib/auth/use-auth-session";
 import { demoScenarios } from "@/lib/scenarios/seed";
-import type { AgentAction } from "@/lib/types/domain";
+import type { AgentAction, DailyUsage, PolicyConfig } from "@/lib/types/domain";
 import { cn } from "@/lib/utils/cn";
 import { truncateMiddle } from "@/lib/utils/format";
 
@@ -91,8 +97,23 @@ const WIZARD_STEPS = [
   { id: 4, label: "Execute" },
 ];
 
+const PLAN_STEP_STATUS_LABEL: Record<PlanStepDiffStatus, string> = {
+  added: "Added",
+  removed: "Removed",
+  moved: "Moved",
+  outcome_changed: "Filter outcome changed",
+  moved_and_outcome_changed: "Moved; filter outcome changed",
+  unchanged: "Unchanged",
+};
+
 export function DecisionConsole() {
-  const { isOperator, loading: sessionLoading } = useAuthSession();
+  const { isOperator, loading: sessionLoading, authenticated, email } = useAuthSession();
+  const sessionKey = authenticated ? `user:${email ?? "wallet"}` : "anonymous";
+  const revisionTrackerRef = useRef(new PlanRevisionTracker());
+  const [planRevisions, setPlanRevisions] = useState<PlanRevision[]>([]);
+  const [compareBaseId, setCompareBaseId] = useState<string | null>(null);
+  const [compareNextId, setCompareNextId] = useState<string | null>(null);
+  const [filterPolicy, setFilterPolicy] = useState<PolicyConfig | null>(null);
   const [step, setStep] = useState(1);
   const [intentMode, setIntentMode] = useState<"scenario" | "ai">("scenario");
   const [selectedScenarioId, setSelectedScenarioId] = useState(demoScenarios[0]?.id ?? "");
@@ -127,6 +148,64 @@ export function DecisionConsole() {
     () => demoScenarios.find((s) => s.id === selectedScenarioId),
     [selectedScenarioId]
   );
+
+  // Reset the revision comparison whenever the signed-in user or session changes.
+  useEffect(() => {
+    revisionTrackerRef.current.resetForSession(sessionKey);
+    setPlanRevisions([]);
+    setCompareBaseId(null);
+    setCompareNextId(null);
+    setGeneratedAction(null);
+  }, [sessionKey]);
+
+  useEffect(() => {
+    if (planRevisions.length < 2 || filterPolicy) {
+      return;
+    }
+
+    let cancelled = false;
+    fetch("/api/policy", { cache: "no-store" })
+      .then((response) => (response.ok ? (response.json() as Promise<{ policy?: PolicyConfig }>) : null))
+      .then((payload) => {
+        if (!cancelled && payload?.policy) {
+          setFilterPolicy(payload.policy);
+        }
+      })
+      .catch(() => undefined);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [planRevisions.length, filterPolicy]);
+
+  const planComparison = useMemo(() => {
+    if (planRevisions.length < 2) {
+      return null;
+    }
+
+    const base =
+      planRevisions.find((revision) => revision.id === compareBaseId) ??
+      planRevisions[planRevisions.length - 2];
+    const next =
+      planRevisions.find((revision) => revision.id === compareNextId) ??
+      planRevisions[planRevisions.length - 1];
+
+    if (!base || !next) {
+      return null;
+    }
+
+    const usage: DailyUsage = { spentXLM: 0, toolCalls: 0, lastUpdated: "1970-01-01T00:00:00.000Z" };
+    const context = filterPolicy ? { policy: filterPolicy, usage } : undefined;
+
+    return {
+      base,
+      next,
+      diff:
+        base.id === next.id
+          ? null
+          : diffPlanRevisions(base.steps, next.steps, { base: context, next: context }),
+    };
+  }, [planRevisions, compareBaseId, compareNextId, filterPolicy]);
 
   const writeDisabled = loading || preparingXdr || sessionLoading || !isOperator;
   const canHumanApprove = decisionData?.result.decision === "REQUIRE_APPROVAL";
@@ -278,6 +357,18 @@ export function DecisionConsole() {
       }
 
       setGeneratedAction(payload.action);
+
+      const revision: PlanRevision = {
+        id: crypto.randomUUID(),
+        createdAt: new Date().toISOString(),
+        steps: [payload.action],
+      };
+      const nextRevisions = revisionTrackerRef.current.record(sessionKey, revision);
+      setPlanRevisions(nextRevisions);
+      if (nextRevisions.length >= 2) {
+        setCompareBaseId(nextRevisions[nextRevisions.length - 2].id);
+        setCompareNextId(nextRevisions[nextRevisions.length - 1].id);
+      }
       pushToast("success", "Action generated.");
     } catch (error) {
       const err = error instanceof Error ? error.message : "AI planning failed.";
@@ -790,6 +881,124 @@ export function DecisionConsole() {
             </Button>
           </CardContent>
         </Card>
+      ) : null}
+
+      {planRevisions.length >= 2 && planComparison ? (
+        <section aria-labelledby="plan-comparison-heading">
+          <Card>
+            <CardHeader>
+              <CardTitle id="plan-comparison-heading">Plan revision changes</CardTitle>
+              <CardDescription>
+                Compare two agent plan revisions from this session. Filter outcomes use the current
+                policy. Raw prompts are not shown.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <label className="space-y-1 text-xs text-[hsl(var(--muted-foreground))]">
+                  <span className="block font-medium uppercase tracking-wider">Base revision</span>
+                  <select
+                    className="h-10 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] px-3 text-sm"
+                    value={planComparison.base.id}
+                    onChange={(event) => setCompareBaseId(event.target.value)}
+                    aria-label="Base plan revision"
+                  >
+                    {planRevisions.map((revision, index) => (
+                      <option key={revision.id} value={revision.id}>
+                        Revision {index + 1} · {new Date(revision.createdAt).toLocaleTimeString()}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="space-y-1 text-xs text-[hsl(var(--muted-foreground))]">
+                  <span className="block font-medium uppercase tracking-wider">New revision</span>
+                  <select
+                    className="h-10 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] px-3 text-sm"
+                    value={planComparison.next.id}
+                    onChange={(event) => setCompareNextId(event.target.value)}
+                    aria-label="New plan revision"
+                  >
+                    {planRevisions.map((revision, index) => (
+                      <option key={revision.id} value={revision.id}>
+                        Revision {index + 1} · {new Date(revision.createdAt).toLocaleTimeString()}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              {!planComparison.diff ? (
+                <p className="text-sm text-[hsl(var(--muted-foreground))]" role="status">
+                  Select two different revisions to compare.
+                </p>
+              ) : (
+                <>
+                  <p
+                    className="text-sm text-[hsl(var(--muted-foreground))]"
+                    role="status"
+                    aria-live="polite"
+                  >
+                    {planComparison.diff.summary.added} added ·{" "}
+                    {planComparison.diff.summary.removed} removed ·{" "}
+                    {planComparison.diff.summary.moved} moved ·{" "}
+                    {planComparison.diff.summary.outcomeChanged} outcome changed ·{" "}
+                    {planComparison.diff.summary.newlyBlocked} newly blocked
+                  </p>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-sm">
+                      <caption className="sr-only">
+                        Step-by-step changes between the base and new plan revisions
+                      </caption>
+                      <thead>
+                        <tr className="border-b border-[hsl(var(--border))] text-xs uppercase tracking-wider text-[hsl(var(--muted-foreground))]">
+                          <th scope="col" className="py-2 pr-3">
+                            Step
+                          </th>
+                          <th scope="col" className="py-2 pr-3">
+                            Change
+                          </th>
+                          <th scope="col" className="py-2 pr-3">
+                            Base filter outcome
+                          </th>
+                          <th scope="col" className="py-2">
+                            New filter outcome
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {planComparison.diff.steps.map((step) => (
+                          <tr
+                            key={step.key}
+                            className="border-b border-[hsl(var(--border)/0.5)] align-top"
+                          >
+                            <td className="py-2 pr-3">
+                              <p className="font-medium break-words">{step.action.name}</p>
+                              <p className="text-xs text-[hsl(var(--muted-foreground))]">
+                                {step.action.amountXLM} XLM → {step.action.domain}
+                              </p>
+                            </td>
+                            <td className="py-2 pr-3">
+                              <span className="rounded bg-[hsl(var(--muted)/0.5)] px-2 py-0.5 text-xs font-medium">
+                                {PLAN_STEP_STATUS_LABEL[step.status]}
+                              </span>
+                              {step.newlyBlocked ? (
+                                <span className="ml-1 rounded bg-rose-500/15 px-2 py-0.5 text-xs font-medium text-rose-300">
+                                  Newly blocked
+                                </span>
+                              ) : null}
+                            </td>
+                            <td className="py-2 pr-3">{step.baseOutcome ?? "—"}</td>
+                            <td className="py-2">{step.nextOutcome ?? "—"}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
+            </CardContent>
+          </Card>
+        </section>
       ) : null}
 
       {message ? (
